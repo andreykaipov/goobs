@@ -269,7 +269,19 @@ func (c *Client) connect() (err error) {
 		return err
 	}
 
-	authComplete := make(chan error)
+	// New returns only the error when authentication does not finish, so the
+	// caller has no client to Disconnect. Tear the socket and the handler
+	// goroutines down on every post-dial failure, including the timeout path.
+	defer func() {
+		if err != nil {
+			c.markDisconnected()
+			c.conn.Close()
+		}
+	}()
+
+	// Buffered so a late Identified, failed Identify write, or 4009 close
+	// cannot block its sender after connect has already returned.
+	authComplete := make(chan error, 1)
 
 	go c.handleRawServerMessages(authComplete)
 	go func() {
@@ -297,7 +309,16 @@ func (c *Client) connect() (err error) {
 	case a := <-authComplete:
 		return a
 	case <-timer.C:
-		return fmt.Errorf("timeout waiting for authentication: %dms", c.client.ResponseTimeout)
+		return fmt.Errorf("timeout waiting for authentication: %dms", c.client.ResponseTimeout.Milliseconds())
+	}
+}
+
+// trySendAuth delivers a handshake result without blocking. connect waits
+// for at most one result; anything later must not pin a goroutine.
+func trySendAuth(auth chan<- error, err error) {
+	select {
+	case auth <- err:
+	default:
 	}
 }
 
@@ -339,7 +360,7 @@ func (c *Client) handleRawServerMessages(auth chan<- error) {
 				case closecodes.UnknownOpCode:
 					continue
 				case closecodes.AuthenticationFailed:
-					auth <- err
+					trySendAuth(auth, err)
 				}
 				// this is like an "abrupt" disconnect
 				c.client.Log.Printf("[DEBUG] Connection terminated: %s", t)
@@ -350,7 +371,6 @@ func (c *Client) handleRawServerMessages(auth chan<- error) {
 				case websocket.ErrCloseSent:
 					// this is like a "graceful" disconnect (i think)
 					c.client.Log.Printf("[DEBUG] Connection was closed: %s", t)
-					c.markDisconnected()
 				default:
 					select {
 					case <-c.client.Disconnected:
@@ -358,6 +378,9 @@ func (c *Client) handleRawServerMessages(auth chan<- error) {
 						c.client.Log.Printf("[ERROR] Unhandled error: %s", t)
 					}
 				}
+				// Every read error must stop the opcode loop, or handleOpcodes
+				// blocks on Opcodes forever.
+				c.markDisconnected()
 				return
 			}
 		}
@@ -381,7 +404,7 @@ func (c *Client) handleRawServerMessages(auth chan<- error) {
 				c.client.Log.Printf("[ERROR] Parse raw message: %s: %s", err, raw)
 			}
 
-			c.client.Opcodes <- opcode
+			c.client.SendOpcode(opcode)
 		}
 	}
 }
@@ -405,11 +428,11 @@ func (c *Client) handleOpcodes(auth chan<- error) {
 			authSecret := base64.StdEncoding.EncodeToString(authHash[:])
 
 			go func() {
-				c.client.Opcodes <- &opcodes.Identify{
+				c.client.SendOpcode(&opcodes.Identify{
 					RPCVersion:         val.RPCVersion,
 					Authentication:     authSecret,
 					EventSubscriptions: c.eventSubscriptions,
-				}
+				})
 			}()
 
 		case *opcodes.Identify:
@@ -417,12 +440,12 @@ func (c *Client) handleOpcodes(auth chan<- error) {
 
 			msg := opcodes.Wrap(val).Bytes()
 			if err := c.writeMessage(websocket.TextMessage, msg); err != nil {
-				auth <- fmt.Errorf("sending Identify to server `%s`: %w", msg, err)
+				trySendAuth(auth, fmt.Errorf("sending Identify to server `%s`: %w", msg, err))
 			}
 
 		case *opcodes.Identified:
 			c.client.Log.Printf("[INFO] Identified; negotiated RPC version: %d", val.NegotiatedRPCVersion)
-			auth <- nil
+			trySendAuth(auth, nil)
 
 		case *opcodes.Reidentify:
 			// can't imagine we need this
@@ -454,7 +477,13 @@ func (c *Client) handleOpcodes(auth chan<- error) {
 		case *opcodes.RequestResponse:
 			c.client.Log.Printf("[TRACE] Got %s Response for ID %s (%d)", val.Type, val.ID, val.Status.Code)
 
-			c.client.IncomingResponses <- val
+			// Select on Disconnected. A bare send sticks this loop when the
+			// caller has already stopped reading, and then shutdown cannot finish.
+			select {
+			case <-c.client.Disconnected:
+				return
+			case c.client.IncomingResponses <- val:
+			}
 
 		default:
 			c.client.Log.Printf("[ERROR] Unhandled opcode %T", op)
@@ -478,8 +507,12 @@ func (c *Client) writeEvent(event any) {
 	c.eventsMu.RLock()
 	defer c.eventsMu.RUnlock()
 
-	// Try to send - use select to handle full channel
+	// Try to send - use select to handle full channel. Every blocking
+	// send also watches Disconnected: markDisconnected closes that
+	// channel before it takes eventsMu, so this lock cannot pin Close.
 	select {
+	case <-c.client.Disconnected:
+		return
 	case c.IncomingEvents <- event:
 		return
 	default:
@@ -488,12 +521,17 @@ func (c *Client) writeEvent(event any) {
 			// incoming events was full (but might not be by now),
 			// so safely read off the oldest, and write the latest
 			select {
+			case <-c.client.Disconnected:
+				return
 			case <-c.IncomingEvents:
 			default:
 			}
 
-			// Channel is guaranteed to be open while we hold the lock
-			c.IncomingEvents <- event
+			// Channel is guaranteed to be open while we hold the lock.
+			select {
+			case <-c.client.Disconnected:
+			case c.IncomingEvents <- event:
+			}
 		}
 	}
 }

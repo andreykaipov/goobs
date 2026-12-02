@@ -47,17 +47,46 @@ type Client struct {
 	Disconnected chan struct{}
 
 	mutex     sync.Mutex
+	opcodeMu  sync.Mutex
 	closeOnce sync.Once
 }
 
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
+		// Disconnected is closed before opcodeMu is taken. SendOpcode may
+		// be blocked in its send while holding opcodeMu; that send also
+		// selects on Disconnected, so it can release the lock. Taking
+		// opcodeMu first would deadlock Disconnect and New behind a stuck
+		// opcode handler. mutex stays held so a request cannot start after
+		// Disconnected is closed.
 		c.mutex.Lock()
 		defer c.mutex.Unlock()
 
 		close(c.Disconnected)
+
+		c.opcodeMu.Lock()
 		close(c.Opcodes)
+		c.opcodeMu.Unlock()
 	})
+}
+
+// SendOpcode delivers an opcode to the handler unless the client has
+// disconnected. The lock is held across the send so Close cannot close
+// Opcodes underneath it. The send selects on Disconnected so a handler that
+// is not receiving cannot pin that lock, and therefore cannot pin Close.
+func (c *Client) SendOpcode(op opcodes.Opcode) {
+	c.opcodeMu.Lock()
+	defer c.opcodeMu.Unlock()
+
+	select {
+	case <-c.Disconnected:
+		return
+	default:
+	}
+	select {
+	case c.Opcodes <- op:
+	case <-c.Disconnected:
+	}
 }
 
 // SendRequest abstracts the logic every subclient uses to send a request and
@@ -94,11 +123,11 @@ func (c *Client) SendRequest(requestBody Params, responseBody Response) error {
 	case <-c.Disconnected:
 		return fmt.Errorf("request %s: client already disconnected", name)
 	default:
-		c.Opcodes <- &opcodes.Request{
+		c.SendOpcode(&opcodes.Request{
 			Type: name,
 			ID:   id,
 			Data: requestBody,
-		}
+		})
 	}
 
 	var response *opcodes.RequestResponse

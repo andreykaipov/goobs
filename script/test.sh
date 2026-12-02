@@ -40,7 +40,7 @@ main() {
         # note: `scenes` and `transitions` must be ran after `ui`
         #
         categories='
-                (client|client_repeat|get_raw_response|multi_goroutine|profile)
+                (client|client_repeat|client_handshake_failure_does_not_leak|client_request_roundtrip|client_late_response_disconnect|client_messages_before_hello|client_read_error_after_connect|get_raw_response|multi_goroutine|profile)
                 config
                 filters
                 general

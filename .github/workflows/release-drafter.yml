@@ -32,7 +32,7 @@ jobs:
     steps:
     - name: draft release
       id: draft-release
-      uses: release-drafter/release-drafter@v7
+      uses: release-drafter/release-drafter@v8
       with:
         config-name: release-drafter.yml
         disable-autolabeler: false
